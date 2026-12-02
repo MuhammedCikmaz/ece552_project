@@ -182,39 +182,93 @@ module hart #(
     reg [ 4:0] mem_wb_ex_mem_id_ex_rd;
 
     // One instruction in flight. Keep the existing execution datapath.
-    reg instruction_busy;
-    reg fetch_pending;
-    reg load_pending;
+    // reg instruction_busy;
+    // reg fetch_pending;
+    // reg load_pending;
     wire memory_stall;
     wire mem_read;
     wire mem_write;
-    assign o_imem_ren = i_imem_ready & ~instruction_busy & ~i_rst & ~halted & ~halt;
-    wire fetch_done = i_imem_valid & (fetch_pending | o_imem_ren);
+    wire [31:0] jump_target; // assigned in EX
+    wire icache_busy;
+    wire [31:0] icache_rdata;
+    wire icache_ren;
+    wire icache_unused_wen; // imem is read only
+    wire [31:0] icache_unused_wdata;
+    reg icache_waiting; // a miss is being filled, keep ren low
+    reg redirect_pending; // a branch resolved while the icache was busy
+    reg [31:0] redirect_pc;
+    // assign o_imem_ren = i_imem_ready & ~instruction_busy & ~i_rst & ~halted & ~halt;
+    // wire fetch_done = i_imem_valid & (fetch_pending | o_imem_ren);
+
+    wire fetch_active = ~i_rst & ~halt & ~halted;
+    assign icache_ren = fetch_active & ~icache_waiting;
+    wire fetch_ok = fetch_active & ~icache_busy; // icache_rdata is valid this cycle
+    wire front_stall = hazard_detect | memory_stall;
+
+    // instruction cache between fetch and the imem ports
+    cache u_icache (
+        .i_clk       (i_clk),
+        .i_rst       (i_rst),
+        .i_mem_ready (i_imem_ready),
+        .o_mem_addr  (o_imem_raddr),
+        .o_mem_ren   (o_imem_ren),
+        .o_mem_wen   (icache_unused_wen),
+        .o_mem_wdata (icache_unused_wdata),
+        .i_mem_rdata (i_imem_rdata),
+        .i_mem_valid (i_imem_valid),
+        .o_busy      (icache_busy),
+        .i_req_addr  (pc),
+        .i_req_ren   (icache_ren),
+        .i_req_wen   (1'b0),
+        .i_req_mask  (4'b1111),
+        .i_req_wdata (32'd0),
+        .o_res_rdata (icache_rdata)
+    );
+
+    // assign o_imem_raddr = pc;
+
+    // wire [31:0] inst    = i_imem_rdata;
+
+    wire [31:0] pc_plus4 = pc + 32'd4;
 
     always @(posedge i_clk) begin
-        if (i_rst) begin
+        if(i_rst) begin
             pc <= RESET_ADDR;
-            instruction_busy <= 1'b0;
-            fetch_pending <= 1'b0;
-        end else begin
-            if (o_imem_ren) begin
-                instruction_busy <= 1'b1;
-                fetch_pending <= 1'b1;
+            // instruction_busy <= 1'b0;
+            // fetch_pending <= 1'b0;
+            icache_waiting <= 0;
+            redirect_pending <= 0;
+        end
+        else begin
+            // if (o_imem_ren) begin
+            //     instruction_busy <= 1'b1;
+            //     fetch_pending <= 1'b1;
+            // end
+            // if (fetch_done)
+            //     fetch_pending <= 1'b0;
+            // if (o_retire_valid) begin
+            //     pc <= o_retire_next_pc;
+            //     instruction_busy <= 1'b0;
+            // end
+
+            icache_waiting <= icache_busy;
+
+            if(redirect && icache_busy) begin
+                // can't move PC in the middle of a fill
+                redirect_pending <= 1;
+                redirect_pc <= jump_target;
             end
-            if (fetch_done)
-                fetch_pending <= 1'b0;
-            if (o_retire_valid) begin
-                pc <= o_retire_next_pc;
-                instruction_busy <= 1'b0;
+            else if (!icache_busy) begin
+                redirect_pending <= 0;
+                if(redirect)
+                    pc <= jump_target;
+                else if (redirect_pending)
+                    pc <= redirect_pc;
+                else if (fetch_ok && !front_stall)
+                    pc <= pc_plus4;
             end
         end
     end
-
-    assign o_imem_raddr = pc;
-
-    wire [31:0] inst    = i_imem_rdata;
-
-    wire [31:0] pc_plus4 = pc + 32'd4;
 
     // IF/ID registers
     reg [31:0] if_id_inst; // save into ID/EX for retirement
@@ -229,10 +283,14 @@ module hart #(
             if_id_flag <= 0;
             // others are ignored while this flag is invalid
         end
-        else if (!hazard_detect) begin
-            if_id_flag <= fetch_done;
+        // else if (!hazard_detect) begin
+        else if (!front_stall) begin
+            // if_id_flag <= fetch_done;
+            // the instruction fetched after a pending redirect is the wrong path
+            if_id_flag <= fetch_ok & ~redirect_pending;
             if_id_pc <= pc;
-            if_id_inst <= inst;
+            // if_id_inst <= inst;
+            if_id_inst <= icache_rdata;
         end
     end
 
@@ -389,8 +447,16 @@ module hart #(
 
     always @(posedge i_clk) begin
         // redirect is for flushing the register
-        if(i_rst || redirect || halted || halt || hazard_detect) begin
+        // if(i_rst || redirect || halted || halt || hazard_detect) begin
+        if(i_rst || redirect || halted || halt) begin
             // again clearing this should be enough
+            id_ex_if_id_flag <= 0;
+        end
+        else if (memory_stall) begin
+            id_ex_rs1_rdata <= executeRs1Data;
+            id_ex_rs2_rdata <= executeRs2Data;
+        end
+        else if (hazard_detect) begin
             id_ex_if_id_flag <= 0;
         end
         else begin
@@ -459,10 +525,15 @@ module hart #(
     // they now should use saved pc + offset
     wire [31:0] pc_target   = id_ex_if_id_pc + id_ex_immediate;
     wire [31:0] jalr_target = {alu_result[31:1], 1'b0};
-    wire [31:0] jump_target = id_ex_op_jalr ? jalr_target : pc_target;
+    // wire [31:0] jump_target = id_ex_op_jalr ? jalr_target : pc_target;
+    assign jump_target = id_ex_op_jalr ? jalr_target : pc_target;
+
     // and it with the valid flag to make sure that the instruction is valid
     // we are going to use this as our flush switch as well since it already identifies the flush behaveour
-    assign redirect = (br_taken | id_ex_op_jal | id_ex_op_jalr) & id_ex_if_id_flag;
+
+    // assign redirect = (br_taken | id_ex_op_jal | id_ex_op_jalr) & id_ex_if_id_flag;
+    // a branch stuck in EX behind a dcache stall must not flush itself
+    assign redirect = (br_taken | id_ex_op_jal | id_ex_op_jalr) & id_ex_if_id_flag & ~memory_stall;
 
     // branch is resolved in EX stage
     assign next_pc = redirect ? jump_target : pc_plus4;
@@ -599,30 +670,70 @@ module hart #(
                              (byte_off == 2'b10) ? {ex_mem_id_ex_rs2_rdata[15:0], 16'b0} :
                                                    {ex_mem_id_ex_rs2_rdata[7:0], 24'b0};
 
-    assign o_dmem_addr  = {ex_mem_alu_result[31:2], 2'b00};
+    wire dcache_busy;
+    wire [31:0] dcache_rdata;
+    reg dcache_waiting; // a miss is being serviced, keep ren/wen low
+
+    // assign o_dmem_addr  = {ex_mem_alu_result[31:2], 2'b00};
+    wire [31:0] req_addr = {ex_mem_alu_result[31:2], 2'b00};
 
     assign mem_read = ex_mem_id_ex_op_load & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
     assign mem_write = ex_mem_id_ex_op_store & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
-    assign o_dmem_ren = mem_read & ~load_pending & i_dmem_ready;
-    assign o_dmem_wen = mem_write & i_dmem_ready;
-    assign o_dmem_wdata = store_data;
-    assign o_dmem_mask = (mem_read | mem_write) ? mem_mask : 4'b0000;
-    assign memory_stall = (mem_read & ~(i_dmem_valid & (load_pending | o_dmem_ren))) |
-                          (mem_write & ~i_dmem_ready);
+    // assign o_dmem_ren = mem_read & ~load_pending & i_dmem_ready;
+    // assign o_dmem_wen = mem_write & i_dmem_ready;
+    wire dcache_ren = mem_read & ~dcache_waiting;
+    wire dcache_wen = mem_write & ~dcache_waiting;
+    // assign o_dmem_wdata = store_data;
+    // assign o_dmem_mask = (mem_read | mem_write) ? mem_mask : 4'b0000;
+    wire [3:0] req_mask = (mem_read | mem_write) ? mem_mask : 4'b0000;
+    
+    // the cache merges partial stores itself and only writes whole words
+    assign o_dmem_mask = 4'b1111;
+    // assign memory_stall = (mem_read & ~(i_dmem_valid & (load_pending | o_dmem_ren))) |
+    //                       (mem_write & ~i_dmem_ready);
+    assign memory_stall = dcache_busy;
+
+    // data cache between the MEM stage and the dmem ports
+    cache u_dcache (
+        .i_clk       (i_clk),
+        .i_rst       (i_rst),
+        .i_mem_ready (i_dmem_ready),
+        .o_mem_addr  (o_dmem_addr),
+        .o_mem_ren   (o_dmem_ren),
+        .o_mem_wen   (o_dmem_wen),
+        .o_mem_wdata (o_dmem_wdata),
+        .i_mem_rdata (i_dmem_rdata),
+        .i_mem_valid (i_dmem_valid),
+        .o_busy      (dcache_busy),
+        .i_req_addr  (req_addr),
+        .i_req_ren   (dcache_ren),
+        .i_req_wen   (dcache_wen),
+        .i_req_mask  (req_mask),
+        .i_req_wdata (store_data),
+        .o_res_rdata (dcache_rdata)
+    );
 
     always @(posedge i_clk) begin
-        if (i_rst || halt || halted)
-            load_pending <= 1'b0;
-        else if (mem_read & i_dmem_valid & (load_pending | o_dmem_ren))
-            load_pending <= 1'b0;
-        else if (o_dmem_ren)
-            load_pending <= 1'b1;
+        // if (i_rst || halt || halted)
+        //     load_pending <= 1'b0;
+        // else if (mem_read & i_dmem_valid & (load_pending | o_dmem_ren))
+        //     load_pending <= 1'b0;
+        // else if (o_dmem_ren)
+        //     load_pending <= 1'b1;
+        if(i_rst)
+            dcache_waiting <= 0;
+        else
+            dcache_waiting <= dcache_busy;
     end
 
-    wire [31:0] load_shifted = (byte_off == 2'b00) ? i_dmem_rdata :
-                               (byte_off == 2'b01) ? {8'b0, i_dmem_rdata[31:8]} :
-                               (byte_off == 2'b10) ? {16'b0, i_dmem_rdata[31:16]} :
-                                                     {24'b0, i_dmem_rdata[31:24]};
+    // wire [31:0] load_shifted = (byte_off == 2'b00) ? i_dmem_rdata :
+    //                            (byte_off == 2'b01) ? {8'b0, i_dmem_rdata[31:8]} :
+    //                            (byte_off == 2'b10) ? {16'b0, i_dmem_rdata[31:16]} :
+    //                                                  {24'b0, i_dmem_rdata[31:24]};
+    wire [31:0] load_shifted = (byte_off == 2'b00) ? dcache_rdata :
+                               (byte_off == 2'b01) ? {8'b0, dcache_rdata[31:8]} :
+                               (byte_off == 2'b10) ? {16'b0, dcache_rdata[31:16]} :
+                                                     {24'b0, dcache_rdata[31:24]};
 
     wire        load_sign = ~ex_mem_id_ex_funct3[2];
     wire [31:0] load_byte = {{24{load_sign & load_shifted[7]}}, load_shifted[7:0]};
@@ -711,12 +822,16 @@ module hart #(
             mem_wb_ex_mem_id_ex_rs2_rdata <= ex_mem_id_ex_rs2_rdata;
             mem_wb_ex_mem_id_ex_if_id_pc <= ex_mem_id_ex_if_id_pc;
             mem_wb_ex_mem_id_ex_if_id_inst <= ex_mem_id_ex_if_id_inst;
-            mem_wb_dmem_addr <= o_dmem_addr;
-            mem_wb_dmem_mask <= o_dmem_mask;
+            // mem_wb_dmem_addr <= o_dmem_addr;
+            mem_wb_dmem_addr <= req_addr;
+            // mem_wb_dmem_mask <= o_dmem_mask;
+            mem_wb_dmem_mask <= req_mask;
             mem_wb_dmem_ren <= mem_read;
             mem_wb_dmem_wen <= mem_write;
-            mem_wb_dmem_rdata <= i_dmem_rdata;
-            mem_wb_dmem_wdata <= o_dmem_wdata;
+            // mem_wb_dmem_rdata <= i_dmem_rdata;
+            mem_wb_dmem_rdata <= dcache_rdata;
+            // mem_wb_dmem_wdata <= o_dmem_wdata;
+            mem_wb_dmem_wdata <= store_data;
         end
     end
 
