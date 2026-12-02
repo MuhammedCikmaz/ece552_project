@@ -159,7 +159,6 @@ module hart #(
     // target for *taken* branches and jumps.
     output wire [31:0] o_retire_next_pc
 );
-    // YOUR CODE HERE
     // 1. FETCH:
     reg  [31:0] pc;
     wire [31:0] next_pc;
@@ -182,11 +181,33 @@ module hart #(
     reg mem_wb_ex_mem_id_ex_uses_rd;
     reg [ 4:0] mem_wb_ex_mem_id_ex_rd;
 
+    // One instruction in flight. Keep the existing execution datapath.
+    reg instruction_busy;
+    reg fetch_pending;
+    reg load_pending;
+    wire memory_stall;
+    wire mem_read;
+    wire mem_write;
+    assign o_imem_ren = i_imem_ready & ~instruction_busy & ~i_rst & ~halted & ~halt;
+    wire fetch_done = i_imem_valid & (fetch_pending | o_imem_ren);
+
     always @(posedge i_clk) begin
-        if (i_rst)
+        if (i_rst) begin
             pc <= RESET_ADDR;
-        else if (!halt && !halted && (redirect || !hazard_detect))
-            pc <= next_pc;
+            instruction_busy <= 1'b0;
+            fetch_pending <= 1'b0;
+        end else begin
+            if (o_imem_ren) begin
+                instruction_busy <= 1'b1;
+                fetch_pending <= 1'b1;
+            end
+            if (fetch_done)
+                fetch_pending <= 1'b0;
+            if (o_retire_valid) begin
+                pc <= o_retire_next_pc;
+                instruction_busy <= 1'b0;
+            end
+        end
     end
 
     assign o_imem_raddr = pc;
@@ -209,7 +230,7 @@ module hart #(
             // others are ignored while this flag is invalid
         end
         else if (!hazard_detect) begin
-            if_id_flag <= 1;
+            if_id_flag <= fetch_done;
             if_id_pc <= pc;
             if_id_inst <= inst;
         end
@@ -508,7 +529,7 @@ module hart #(
         if (i_rst || halted || halt) begin
             ex_mem_id_ex_if_id_flag <= 1'b0;
         end
-        else begin
+        else if (!memory_stall) begin
             ex_mem_id_ex_if_id_flag <= id_ex_if_id_flag;
 
             ex_mem_alu_result <= alu_result;
@@ -580,10 +601,23 @@ module hart #(
 
     assign o_dmem_addr  = {ex_mem_alu_result[31:2], 2'b00};
 
-    assign o_dmem_ren   = ex_mem_id_ex_op_load & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
-    assign o_dmem_wen   = ex_mem_id_ex_op_store & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
+    assign mem_read = ex_mem_id_ex_op_load & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
+    assign mem_write = ex_mem_id_ex_op_store & ~trap & ex_mem_id_ex_if_id_flag & ~i_rst & ~halt & ~halted;
+    assign o_dmem_ren = mem_read & ~load_pending & i_dmem_ready;
+    assign o_dmem_wen = mem_write & i_dmem_ready;
     assign o_dmem_wdata = store_data;
-    assign o_dmem_mask  = (o_dmem_ren | o_dmem_wen) ? mem_mask : 4'b0000;
+    assign o_dmem_mask = (mem_read | mem_write) ? mem_mask : 4'b0000;
+    assign memory_stall = (mem_read & ~(i_dmem_valid & (load_pending | o_dmem_ren))) |
+                          (mem_write & ~i_dmem_ready);
+
+    always @(posedge i_clk) begin
+        if (i_rst || halt || halted)
+            load_pending <= 1'b0;
+        else if (mem_read & i_dmem_valid & (load_pending | o_dmem_ren))
+            load_pending <= 1'b0;
+        else if (o_dmem_ren)
+            load_pending <= 1'b1;
+    end
 
     wire [31:0] load_shifted = (byte_off == 2'b00) ? i_dmem_rdata :
                                (byte_off == 2'b01) ? {8'b0, i_dmem_rdata[31:8]} :
@@ -653,7 +687,7 @@ module hart #(
     reg [31:0] mem_wb_dmem_wdata;
 
     always @(posedge i_clk) begin
-        if (i_rst || halted || halt) begin
+        if (i_rst || halted || halt || memory_stall) begin
             mem_wb_ex_mem_id_ex_if_id_flag <= 1'b0;
         end
         else begin
@@ -679,8 +713,8 @@ module hart #(
             mem_wb_ex_mem_id_ex_if_id_inst <= ex_mem_id_ex_if_id_inst;
             mem_wb_dmem_addr <= o_dmem_addr;
             mem_wb_dmem_mask <= o_dmem_mask;
-            mem_wb_dmem_ren <= o_dmem_ren;
-            mem_wb_dmem_wen <= o_dmem_wen;
+            mem_wb_dmem_ren <= mem_read;
+            mem_wb_dmem_wen <= mem_write;
             mem_wb_dmem_rdata <= i_dmem_rdata;
             mem_wb_dmem_wdata <= o_dmem_wdata;
         end

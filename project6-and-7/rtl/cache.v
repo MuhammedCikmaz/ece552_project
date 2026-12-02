@@ -96,6 +96,165 @@ module cache (
     reg       lru   [DEPTH - 1:0];
 
     // Fill in your implementation here.
+
+
+
+    localparam IDLE = 2'b00; // waiting for a request we answer hits here
+    localparam FILL = 2'b01; // bringing the missing line in from memory every cycle
+    localparam UPDATE_CACHE = 2'b10; // writing the store data into the cache
+    localparam WRITE_MEMORY = 2'b11; // sending the store data to memory
+
+    // FSM registers
+    // saved when we leave IDLE, since ren/wen drop after the first cycle and
+    // victim can change while the line is being filled
+    reg [1:0] state;
+    reg [0:0] selected_way;
+    reg [0:0] pending_write;
+    reg [2:0] issued;
+    reg [1:0] received;
+
+    // address split
+    wire [T - 1:0] tag = i_req_addr[31:9];
+    wire [S - 1:0] set = i_req_addr[8:4];
+    wire [1:0] word = i_req_addr[3:2];
+
+    // 2 way set associative cache
+    // a way hits when its line is valid and holds the same tag
+    wire hit0 = valid[set][0] & (tags0[set] == tag);
+    wire hit1 = valid[set][1] & (tags1[set] == tag);
+    wire hit = hit0 | hit1;
+    wire hit_way = hit1; 
+
+    wire victim = ~valid[set][0] ? 1'b0 :
+                  ~valid[set][1] ? 1'b1 :
+                  ~lru[set];
+
+    // chose the way
+    // in IDLE we use the way that hit, after that the way we saved
+    wire way = (state == IDLE) ? hit_way : selected_way;
+    wire [31:0] cached_word = way ? datas1[set][word] : datas0[set][word];
+
+    // byte-masked write data
+    wire [31:0] merged = {
+        i_req_mask[3] ? i_req_wdata[31:24] : cached_word[31:24],
+        i_req_mask[2] ? i_req_wdata[23:16] : cached_word[23:16],
+        i_req_mask[1] ? i_req_wdata[15: 8] : cached_word[15: 8],
+        i_req_mask[0] ? i_req_wdata[ 7: 0] : cached_word[ 7: 0]
+    };
+
+
+    // control conditions
+    wire in_idle = (state == IDLE);
+    wire req = i_req_ren | i_req_wen; // any request this cycle
+    wire miss = in_idle & req & ~hit; // reads and writes both fill first (write-allocate)
+    wire read_hit = in_idle & i_req_ren & hit;
+    wire write_hit_now = in_idle & i_req_wen & hit & i_mem_ready;
+    wire write_hit_wait = in_idle & i_req_wen & hit & ~i_mem_ready;
+    wire fill_read = (state == FILL) & i_mem_ready & (issued < 4);
+    wire fill_word = (state == FILL) & i_mem_valid;
+    wire fill_complete = fill_word & (received == 3);
+    wire mem_write = write_hit_now | ((state == WRITE_MEMORY) & i_mem_ready);
+
+    // outputs
+    assign o_mem_ren = fill_read;
+    assign o_mem_wen = mem_write;
+    assign o_mem_addr = (state == FILL) ? {tag, set, issued[1:0], 2'b00} : {i_req_addr[31:2], 2'b00};
+    assign o_mem_wdata = merged;
+    // on a hit the data is ready right away. the CPU ignores it while we are busy
+    assign o_res_rdata = cached_word;
+    // stall in the same cycle as a miss or a write that has to wait, then stay
+    // busy until the FSM is back in IDLE
+    assign o_busy = ~in_idle | miss | write_hit_wait;
+
+    // valid bits and replacement bits
+    genvar g;
+    generate
+    for (g = 0; g < DEPTH; g = g + 1) begin : set_state
+        always @(posedge i_clk) begin
+            if (i_rst) begin
+                // empty cache after reset
+                valid[g] <= 2'b00;
+                lru[g] <= 1'b0;
+            end else begin
+                // only the set this request maps to changes
+                if (set == g) begin
+                    if (fill_complete) begin
+                        // the new line is ready
+                        // mark it valid and most recently used
+                        valid[g][selected_way] <= 1'b1;
+                        lru[g] <= selected_way;
+                    end else if (read_hit | write_hit_now) begin
+                        lru[g] <= hit_way;
+                    end else if (state == UPDATE_CACHE) begin
+                        lru[g] <= selected_way;
+                    end
+                end
+            end
+        end
+    end
+    endgenerate
+
+    // FSM
+    always @(posedge i_clk) begin
+        if (i_rst) begin
+            state <= IDLE;
+            selected_way <= 1'b0;
+            pending_write <= 1'b0;
+            issued <= 3'd0;
+            received <= 2'd0;
+        end else begin
+            case (state)
+                IDLE: begin
+                    if (miss) begin
+                        selected_way <= victim;
+                        pending_write <= i_req_wen;
+                        issued <= 3'd0;
+                        received <= 2'd0;
+                        state <= FILL;
+                    end else if (write_hit_now) begin
+                        if (hit_way)
+                            datas1[set][word] <= merged;
+                        else
+                            datas0[set][word] <= merged;
+                    end else if (write_hit_wait) begin
+                        selected_way <= hit_way;
+                        state <= UPDATE_CACHE;
+                    end
+                    // a read hit needs nothing here, the data is already on o_res_rdata
+                end
+                FILL: begin
+                    if (fill_read)
+                        issued <= issued + 3'd1;
+                    if (fill_word) begin
+                        if (selected_way)
+                            datas1[set][received] <= i_mem_rdata;
+                        else
+                            datas0[set][received] <= i_mem_rdata;
+                        received <= received + 2'd1;
+                    end
+                    if (fill_complete) begin
+                        if (selected_way)
+                            tags1[set] <= tag;
+                        else
+                            tags0[set] <= tag;
+                        state <= pending_write ? UPDATE_CACHE : IDLE;
+                    end
+                end
+                UPDATE_CACHE: begin
+                    if (selected_way)
+                        datas1[set][word] <= merged;
+                    else
+                        datas0[set][word] <= merged;
+                    state <= WRITE_MEMORY;
+                end
+                WRITE_MEMORY: begin
+                    if (i_mem_ready)
+                        state <= IDLE;
+                end
+                default: state <= IDLE;
+            endcase
+        end
+    end
 endmodule
 
 `default_nettype wire
